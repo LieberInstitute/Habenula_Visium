@@ -4,9 +4,8 @@
 #SBATCH --job-name=07_prep_hd_assets
 #SBATCH -c 4
 #SBATCH -t 2-00:00:00
-#SBATCH -o ../../processed-data/12_apps_and_sharing/logs/07_prep_hd_assets.%A_%a.txt
-#SBATCH -e ../../processed-data/12_apps_and_sharing/logs/07_prep_hd_assets.%A_%a.txt
-#SBATCH --mail-type=ALL
+#SBATCH -o ../../processed-data/12_apps_and_sharing/logs/07_prep_hd_assets_%a.txt
+#SBATCH -e ../../processed-data/12_apps_and_sharing/logs/07_prep_hd_assets_%a.txt
 #SBATCH --array=1-10%3
 
 set -e

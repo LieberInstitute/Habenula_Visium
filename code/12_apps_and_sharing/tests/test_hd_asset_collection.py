@@ -1,6 +1,8 @@
 """Synthetic Stage 08 contract tests; no project assets or pyvips required."""
 
 import csv
+import ctypes
+import errno
 import importlib.util
 import json
 import os
@@ -8,6 +10,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 import numpy as np
@@ -270,3 +273,47 @@ class CollectionTests(unittest.TestCase):
             collector.publish(stage, self.output)
         self.assertTrue(stage.is_dir())
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_publish_falls_back_when_noreplace_is_unsupported(self):
+        for error in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            with self.subTest(error=error):
+                # The mock must allow ctypes function signature attributes.
+                rename = mock.Mock(side_effect=lambda *args: (ctypes.set_errno(error), -1)[1])
+                with mock.patch.object(collector.ctypes, "CDLL", return_value=mock.Mock(renameat2=rename)):
+                    self.collect()
+                self.assertEqual({p.name for p in self.output.iterdir()},
+                                 {"manifest.json", "asset_summary.csv", "excluded_cells.csv"})
+                for path in self.output.iterdir():
+                    path.unlink()
+                self.output.rmdir()
+
+    def test_fallback_publish_preserves_existing_directory(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        self.output.mkdir()
+        rename = mock.Mock(side_effect=lambda *args: (ctypes.set_errno(errno.EINVAL), -1)[1])
+        with mock.patch.object(collector.ctypes, "CDLL", return_value=mock.Mock(renameat2=rename)):
+            with self.assertRaises(FileExistsError):
+                collector.publish(stage, self.output)
+        self.assertTrue(stage.is_dir())
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_fallback_publish_rolls_back_incomplete_output(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        (stage / "asset_summary.csv").write_text("summary", encoding="utf-8")
+        rename = mock.Mock(side_effect=lambda *args: (ctypes.set_errno(errno.EINVAL), -1)[1])
+        with mock.patch.object(collector.ctypes, "CDLL", return_value=mock.Mock(renameat2=rename)):
+            with self.assertRaises(FileNotFoundError):
+                collector.publish(stage, self.output)
+        self.assertFalse(self.output.exists())
+        self.assertEqual((stage / "asset_summary.csv").read_text(encoding="utf-8"), "summary")
+
+    def test_publish_does_not_fall_back_on_permission_error(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        rename = mock.Mock(side_effect=lambda *args: (ctypes.set_errno(errno.EACCES), -1)[1])
+        with mock.patch.object(collector.ctypes, "CDLL", return_value=mock.Mock(renameat2=rename)):
+            with self.assertRaises(PermissionError):
+                collector.publish(stage, self.output)
+        self.assertFalse(self.output.exists())

@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 import csv
 import ctypes
+import errno
 import hashlib
 import json
 import math
@@ -361,7 +362,23 @@ def publish(stage, output):
     at_fdcwd, rename_noreplace = -100, 1
     if rename(at_fdcwd, os.fsencode(stage), at_fdcwd, os.fsencode(output), rename_noreplace) != 0:
         error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(output))
+        if error not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise OSError(error, os.strerror(error), str(output))
+        # NFS may not support RENAME_NOREPLACE. Reserve the destination with
+        # exclusive mkdir and publish the manifest only after its companion files.
+        # Readers must use manifest.json as the completion marker on this path.
+        output.mkdir()
+        moved = []
+        try:
+            for name in ("asset_summary.csv", "excluded_cells.csv", "manifest.json"):
+                (stage / name).rename(output / name)
+                moved.append(name)
+        except OSError:
+            for name in reversed(moved):
+                (output / name).rename(stage / name)
+            output.rmdir()
+            raise
+        stage.rmdir()
 
 
 def run(root, assets_dir, cells, output):
