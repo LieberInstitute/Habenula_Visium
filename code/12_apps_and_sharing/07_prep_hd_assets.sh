@@ -9,10 +9,9 @@
 
 set -euo pipefail
 
-# Submit from code/12_apps_and_sharing.
 module load visium_hd/1.0
 module list
 export VIPS_CONCURRENCY="${SLURM_CPUS_PER_TASK:-4}"
 date
-python "$(dirname "${BASH_SOURCE[0]}")/07_prep_hd_assets.py" "$@"
+python 07_prep_hd_assets.py "$@"
 date
