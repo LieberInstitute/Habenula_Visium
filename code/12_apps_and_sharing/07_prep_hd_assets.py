@@ -5,6 +5,8 @@ Use a new output directory for each run, including check-only runs. The whole
 output directory is published atomically after its contents are complete.
 """
 
+from __future__ import annotations
+
 import argparse
 from collections import Counter, defaultdict
 import csv

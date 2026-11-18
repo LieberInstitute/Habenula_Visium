@@ -9,11 +9,10 @@
 
 set -euo pipefail
 
-# Submit from code/12_apps_and_sharing with a prepared Python environment.
-# No module is loaded: the older visium_hd module does not supply this stack.
-# Set HD_ASSETS_PYTHON to the full interpreter path when submitting the job.
-: "${HD_ASSETS_PYTHON:?Set HD_ASSETS_PYTHON to a Python with numpy, scipy, h5py, shapely, tifffile, imagecodecs, and pyvips (plus libvips)}"
+# Submit from code/12_apps_and_sharing.
+module load visium_hd/1.0
+module list
 export VIPS_CONCURRENCY="${SLURM_CPUS_PER_TASK:-4}"
 date
-"${HD_ASSETS_PYTHON}" "$(dirname "${BASH_SOURCE[0]}")/07_prep_hd_assets.py" "$@"
+python "$(dirname "${BASH_SOURCE[0]}")/07_prep_hd_assets.py" "$@"
 date

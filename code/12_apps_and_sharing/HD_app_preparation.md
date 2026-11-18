@@ -14,11 +14,9 @@ spatialLIBD build (including BPCells). The wrapper loads `conda_R/4.6`.
 
 `07_prep_hd_assets.py` / `.sh` validate bin2cell identity, polygonize sparse
 nuclear masks, recover per-piece transforms, and generate full-resolution,
-oriented, tiled pyramidal OME-BigTIFFs. Python needs numpy, scipy, h5py, shapely,
-tifffile, imagecodecs, and pyvips; pyvips also needs the native libvips runtime
-with TIFF support. The current Python console has the first six but lacks
-pyvips. No packages were installed. The wrapper deliberately does not choose
-or modify a Conda environment; supply its interpreter as `HD_ASSETS_PYTHON`.
+oriented, tiled pyramidal OME-BigTIFFs. The wrapper loads `visium_hd/1.0`,
+which supplies the Python dependencies and native libvips runtime with TIFF
+support. No interpreter-path override or separate environment setup is needed.
 
 ## Execution order
 
@@ -28,8 +26,7 @@ Each output must be new: existing outputs are never overwritten.
 
 ```bash
 sbatch 06_prep_hd_sfe.sh --export-cells
-# Wait for export to finish. Set this to your prepared environment's interpreter:
-export HD_ASSETS_PYTHON=/absolute/path/to/python
+# Wait for export to finish:
 sbatch 07_prep_hd_assets.sh
 # Wait for image/geometry generation and review matching_qc.csv and overlays:
 sbatch 06_prep_hd_sfe.sh --prepare
@@ -63,9 +60,10 @@ asset manifest must contain exactly that sample. Alternatively generate all
 assets and prepare all samples together.
 
 ```bash
-"$HD_ASSETS_PYTHON" 07_prep_hd_assets.py --check-only --output-dir /path/to/new/check
-"$HD_ASSETS_PYTHON" 07_prep_hd_assets.py --geometry-only --sample Br9902_1 --output-dir /path/to/new/pilot
-"$HD_ASSETS_PYTHON" -B -m unittest discover -s tests
+module load visium_hd/1.0
+python 07_prep_hd_assets.py --check-only --output-dir /path/to/new/check
+python 07_prep_hd_assets.py --geometry-only --sample Br9902_1 --output-dir /path/to/new/pilot
+python -B -m unittest discover -s tests
 ```
 
 Check-only scans label provenance and fits transforms, without writing polygons
@@ -78,8 +76,9 @@ Initial all-sample checks on the existing atlas metadata found 287,181 matched
 cells and 144 exclusions: 138 aggregate-metadata conflicts and six missing IDs.
 All ten transform fits had maximum retained residual below 1.28 pixels. These
 figures may change when source artifacts change. A 200-nucleus Br9902 geometry
-pilot succeeded. Image generation remains unverified until pyvips/libvips are
-available; the image integration test skips without them.
+pilot succeeded. Image generation has not yet been verified with the updated
+module; run the tests above before processing full-resolution images. The image
+integration test should run rather than skip in the updated module.
 
 The native mask is reconstructed in full-resolution image coordinates using
 its actual saved crop dimensions, then transformed with the same affine as
