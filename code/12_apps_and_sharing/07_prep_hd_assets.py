@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Register Visium HD nuclear outlines and full H&E captures to split SPE coordinates.
 
-Use a new output directory for each run, including check-only runs. The whole
-output directory is published atomically after its contents are complete.
+Each array task publishes one fresh sample directory atomically. Use --sample
+to run a single tissue piece outside SLURM.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 import csv
 from dataclasses import dataclass
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
 import tempfile
+from urllib.parse import quote
 from xml.sax.saxutils import escape
 
 import h5py
@@ -31,7 +35,10 @@ import tifffile
 CELL_FIELDS = ("key", "sample_id", "array_row", "array_col", "bin_count", "x", "y")
 QC_FIELDS = ("key", "sample_id", "status", "detail", "residual_px")
 APP_DATA = Path("processed-data/12_apps_and_sharing")
+ASSET_STAGE = "07_prep_hd_assets"
+SAMPLE_TABLE = Path("raw-data/sample_info/hd_basic_info_split.csv")
 BIN2CELL = Path("processed-data/09_HD_cell_level/new_samples2")
+LOWRES_LONG_SIDE = 1200
 HE_MPP = 0.3
 HE_CROP_BUFFER = 150
 MAX_RESIDUAL = 2.0
@@ -39,6 +46,39 @@ SCALE_TOL = 1e-3
 ARRAY_TOL = 1e-6
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 CELL_KEY = re.compile(r"([1-9][0-9]*)_(H1-[A-Za-z0-9]+_[A-Za-z0-9]+_[0-9]{4})\Z")
+
+
+def select_sample(root, override, task_id):
+    if override is not None:
+        if not IDENTIFIER.fullmatch(override):
+            raise ValueError(f"Invalid --sample: {override!r}")
+        return override
+    if task_id is None:
+        return None
+    if not re.fullmatch(r"(?:[1-9]|10)", task_id):
+        raise ValueError(f"SLURM_ARRAY_TASK_ID must be 1..10, got {task_id!r}")
+    with (root / SAMPLE_TABLE).open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        if "tissue_id" not in (reader.fieldnames or []):
+            raise ValueError(f"{SAMPLE_TABLE} must have a tissue_id column")
+        samples = [row["tissue_id"] for row in reader]
+    if (len(samples) != 10 or len(set(samples)) != 10 or
+            not all(IDENTIFIER.fullmatch(sample or "") for sample in samples)):
+        raise ValueError(f"{SAMPLE_TABLE} must have ten unique, valid tissue IDs")
+    return samples[int(task_id) - 1]
+
+
+def cells_provenance(cells, stat):
+    digest = hashlib.sha256()
+    with cells.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return {"path": str(cells), "size_bytes": stat.st_size,
+            "mtime_ns": str(stat.st_mtime_ns), "sha256": digest.hexdigest()}
+
+
+def file_identity(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @dataclass
@@ -433,25 +473,41 @@ def write_image(capture, sample, matrix, translation, extent, destination, pyvip
         return len(base.levels)
 
 
-def write_overlay(directory, extent, cells, image_levels, pyvips):
+def write_lowres(pyramid, image_levels, extent, destination, pyvips):
+    """Downsample the oriented pyramid without changing its SPE extent or y direction."""
+    xmin, ymin, xmax, ymax = extent
+    width, height = xmax - xmin, ymax - ymin
+    scale = LOWRES_LONG_SIDE / max(width, height)
+    target_width, target_height = (max(1, round(length * scale)) for length in (width, height))
+    # Read the coarsest level at least as large as the preview (or the base if
+    # the whole capture is smaller). Resize each axis to the exact target size.
+    level = max(0, min(image_levels - 1, int(np.log2(1 / scale))))
+    options = {"subifd": level - 1} if level else {}
+    image = pyvips.Image.tiffload(str(pyramid), access="sequential", **options)
+    image = image.resize(target_width / image.width, vscale=target_height / image.height)
+    if (image.width, image.height) != (target_width, target_height):
+        raise ValueError(f"Unexpected lowres image dimensions for {pyramid}")
+    image.pngsave(str(destination))
+    return {"lowres_width": image.width, "lowres_height": image.height,
+            "lowres_scale_factor": scale}
+
+
+def write_overlay(path, extent, cells, record):
     """QC sketch of representative outlines and SPE points in the unshifted frame."""
     xmin, ymin, xmax, ymax = extent
     width, height = xmax - xmin, ymax - ymin
-    size = min(1.0, 1200 / max(width, height))
-    thumbnail = ""
-    if image_levels is not None:
-        # Pick an existing pyramid level near the desired resolution.
-        level = max(1, min(image_levels - 1, int(np.log2(1 / size))))
-        image = pyvips.Image.new_from_file(str(directory / "he.ome.tif"), subifd=level - 1)
-        shrink = min(1.0, 1200 / max(image.width, image.height))
-        if shrink < 1:
-            image = image.resize(shrink)
-        image.pngsave(str(directory / "thumbnail.png"))
-        thumbnail = f'<image href="thumbnail.png" x="{xmin}" y="{ymin}" width="{width}" height="{height}" preserveAspectRatio="none"/>'
-    with (directory / "overlay.svg").open("w", encoding="utf-8") as out:
-        out.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="{max(1, round(width * size))}" '
-                  f'height="{max(1, round(height * size))}" viewBox="{xmin} {ymin} {width} {height}">\n')
-        out.write(thumbnail + '\n<g fill="none" stroke="cyan" stroke-width="0.75">\n')
+    size = record["lowres_scale_factor"] or min(1.0, LOWRES_LONG_SIDE / max(width, height))
+    display_width = record["lowres_width"] or max(1, round(width * size))
+    display_height = record["lowres_height"] or max(1, round(height * size))
+    background = ""
+    if record["lowres"] is not None:
+        href = quote(os.path.relpath(record["lowres"], Path(record["overlay"]).parent))
+        background = (f'<image href="{href}" x="{xmin}" y="{ymin}" width="{width}" '
+                      f'height="{height}" preserveAspectRatio="none"/>')
+    with path.open("w", encoding="utf-8") as out:
+        out.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="{display_width}" '
+                  f'height="{display_height}" viewBox="{xmin} {ymin} {width} {height}">\n')
+        out.write(background + '\n<g fill="none" stroke="cyan" stroke-width="0.75">\n')
         for match, geometry in cells:
             parts = geometry.geoms if geometry.geom_type == "MultiPolygon" else [geometry]
             for polygon in parts:
@@ -507,14 +563,14 @@ def write_boundaries(directory, matches, capture, matrix, translation):
     return overlay
 
 
-def process_sample(sample, matches, capture, stage, output, check_only, pyvips, setup_error=None):
-    directory = stage / sample
-    final = output / sample
+def process_sample(sample, matches, capture, directory, final, check_only, pyvips,
+                   setup_error=None, overlay_paths=None):
     record = {
         "sample_id": sample,
         "geojson": str(final / "boundaries.geojson"),
         "cells": str(final / "cells.csv"),
         "image": str(final / "he.ome.tif"),
+        "lowres": None, "lowres_width": None, "lowres_height": None, "lowres_scale_factor": None,
         "geometry_written": False, "image_written": False,
         "extent": None, "width": None, "height": None, "y_direction": "down",
         "affine": None, "mpp": None, "original_paths": None,
@@ -559,21 +615,22 @@ def process_sample(sample, matches, capture, stage, output, check_only, pyvips, 
                     if m.status == "pending":
                         m.status = "matched"
             else:
-                directory.mkdir()
+                directory.mkdir(exist_ok=True)
                 overlay = write_boundaries(directory, matches, capture, matrix, translation)
                 record["geometry_written"] = True
-                levels = None
                 if pyvips is not None:
-                    levels = write_image(capture, sample, matrix, translation, extent,
-                                         directory / "he.ome.tif", pyvips)
+                    pyramid = directory / "he.ome.tif"
+                    levels = write_image(capture, sample, matrix, translation, extent, pyramid, pyvips)
+                    record.update(write_lowres(pyramid, levels, extent, directory / "lowres.png", pyvips),
+                                  lowres=str(final / "lowres.png"))
                     record["image_written"] = True
-                    record["thumbnail"] = str(final / "thumbnail.png")
-                write_overlay(directory, extent, overlay, levels, pyvips)
-                record["overlay"] = str(final / "overlay.svg")
+                overlay_stage, overlay_final = overlay_paths or (directory / "overlay.svg", final / "overlay.svg")
+                record["overlay"] = str(overlay_final)
+                write_overlay(overlay_stage, extent, overlay, record)
     if not record["geometry_written"] and not check_only:
         # An empty FeatureCollection allows downstream allow-unmatched exports
         # to handle a wholly excluded sample without guessing a transform.
-        directory.mkdir()
+        directory.mkdir(exist_ok=True)
         (directory / "boundaries.geojson").write_text(
             '{"type":"FeatureCollection","features":[]}\n', encoding="utf-8")
         write_csv(directory / "cells.csv", CELL_FIELDS, [])
@@ -585,10 +642,17 @@ def process_sample(sample, matches, capture, stage, output, check_only, pyvips, 
     return record
 
 
-def run(root, cells, output, sample, check_only, geometry_only):
+def run(root, cells, output, sample, check_only, geometry_only, *, flat=False):
+    root = root.resolve()
+    cells = cells.resolve()
+    output = output.absolute()
+    if flat and (not sample or not IDENTIFIER.fullmatch(sample)):
+        raise ValueError("Flat output requires a single valid sample ID")
     if output.exists() or output.is_symlink():
-        raise FileExistsError(f"Output already exists; choose a fresh --output-dir: {output}")
+        raise FileExistsError(f"Output already exists; choose a fresh --output-dir or --assets-dir: {output}")
+    source_stat = cells.stat()
     groups = read_cells(cells, sample)
+    provenance = cells_provenance(cells, source_stat)
     pyvips = None if check_only or geometry_only else require_pyvips()
     by_capture = defaultdict(dict)
     for sample_id, matches in groups.items():
@@ -596,9 +660,16 @@ def run(root, cells, output, sample, check_only, geometry_only):
         by_capture[next(iter(captures), None)][sample_id] = matches
     output.parent.mkdir(parents=True, exist_ok=True)
     # The stage shares a filesystem with output so rename does not copy pyramids.
-    with tempfile.TemporaryDirectory(prefix=".hd-assets-", dir=output.parent) as temp:
+    with ExitStack() as stack:
+        temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=".hd-assets-", dir=output.parent))
         stage = Path(temp) / "assets"
         stage.mkdir()
+        overlay_paths = None
+        if flat and not check_only:
+            plot_parent = root / "plots/12_apps_and_sharing" / ASSET_STAGE
+            plot_parent.mkdir(parents=True, exist_ok=True)
+            plot_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=".hd-qc-", dir=plot_parent))
+            overlay_paths = (Path(plot_temp) / "overlay.svg", plot_parent / sample / "overlay.svg")
         records = []
         for capture_id, pieces in sorted(by_capture.items(), key=lambda item: item[0] or ""):
             capture = None
@@ -615,19 +686,30 @@ def run(root, cells, output, sample, check_only, geometry_only):
                         if m.status == "pending":
                             m.reject("capture_provenance_failed", error)
             for sample_id, group in pieces.items():
-                records.append(process_sample(sample_id, group, capture, stage, output,
-                                              check_only, pyvips, error))
+                directory, final = (stage, output) if flat else (stage / sample_id, output / sample_id)
+                records.append(process_sample(sample_id, group, capture, directory, final,
+                                              check_only, pyvips, error, overlay_paths))
             del capture
+        if flat and pyvips is not None and not all(r["count"] and r["image_written"] for r in records):
+            reason = records[0].get("error") or "no matched cells"
+            raise ValueError(f"{sample}: production assets were not completed ({reason}); use --check-only for diagnostics")
         write_csv(stage / "matching_qc.csv", QC_FIELDS,
                   (m.qc() for group in groups.values() for m in group))
         with (stage / "manifest.json").open("w", encoding="utf-8") as handle:
             json.dump({"schema_version": 1, "check_only": check_only, "cells": str(cells),
+                       "cells_sha256": provenance["sha256"], "cells_provenance": provenance,
                        "samples": sorted(records, key=lambda record: record["sample_id"])},
                       handle, indent=2, allow_nan=False)
             handle.write('\n')
+        if file_identity(cells.stat()) != file_identity(source_stat):
+            raise ValueError(f"Source cells changed during Stage 07: {cells}")
         if output.exists() or output.is_symlink():
             raise FileExistsError(f"Output already exists: {output}")
         stage.rename(output)
+        if overlay_paths is not None and overlay_paths[0].is_file():
+            overlay_stage, overlay_final = overlay_paths
+            overlay_final.parent.mkdir(exist_ok=True)
+            overlay_stage.replace(overlay_final)
     return records
 
 
@@ -635,17 +717,26 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument("--cells", type=Path, help="SPE cells CSV; defaults to the R export")
-    parser.add_argument("--output-dir", type=Path, help="Fresh output directory (must not exist)")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--assets-dir", type=Path, help="Parent directory for per-sample assets")
+    destination.add_argument("--output-dir", type=Path, help="Fresh output directory for a standalone pilot")
     parser.add_argument("--sample", help="Limit to one oriented SPE tissue ID, e.g. Br9902_1")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--geometry-only", action="store_true", help="Skip image generation and pyvips")
     mode.add_argument("--check-only", action="store_true", help="Write only diagnostics and transforms")
     args = parser.parse_args(argv)
     root = args.root.resolve()
-    cells = (args.cells or root / APP_DATA / "06_prep_hd_sfe/cells.csv").resolve()
-    output = (args.output_dir or root / APP_DATA / "07_prep_hd_assets").absolute()
+    cells = args.cells or root / APP_DATA / "06_export_hd_cells/cells.csv"
     try:
-        records = run(root, cells, output, args.sample, args.check_only, args.geometry_only)
+        sample = select_sample(root, args.sample, os.environ.get("SLURM_ARRAY_TASK_ID"))
+        if args.output_dir is None:
+            if sample is None:
+                raise ValueError("Set SLURM_ARRAY_TASK_ID or pass --sample (or use --output-dir for a standalone pilot)")
+            output = (args.assets_dir or root / APP_DATA / ASSET_STAGE) / sample
+        else:
+            output = args.output_dir
+        records = run(root, cells, output, sample, args.check_only, args.geometry_only,
+                      flat=args.output_dir is None)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
     return 0 if all(r["count"] > 0 for r in records) else 1

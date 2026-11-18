@@ -1,11 +1,11 @@
 #!/bin/bash
 #SBATCH -p katun
 #SBATCH --mem=40G
-#SBATCH --job-name=06_prep_hd_sfe
+#SBATCH --job-name=09_prepare_hd_app
 #SBATCH -c 4
 #SBATCH -t 1-00:00:00
-#SBATCH -o ../../processed-data/12_apps_and_sharing/logs/06_prep_hd_sfe.txt
-#SBATCH -e ../../processed-data/12_apps_and_sharing/logs/06_prep_hd_sfe.txt
+#SBATCH -o ../../processed-data/12_apps_and_sharing/logs/09_prepare_hd_app.txt
+#SBATCH -e ../../processed-data/12_apps_and_sharing/logs/09_prepare_hd_app.txt
 #SBATCH --mail-type=ALL
 
 set -e
@@ -26,8 +26,8 @@ module load conda_R/4.6
 ## List current modules for reproducibility
 module list
 
-## Edit with your job command
-Rscript 06_prep_hd_sfe.R "$@"
+# Submit after reviewing the stage 08 exclusion report and alignment plots.
+Rscript prep_hd_sfe.R --prepare --allow-unmatched
 
 echo "**** Job ends ****"
 date

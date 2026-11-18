@@ -25,7 +25,7 @@ options("golem.app.prod" = TRUE)
 options(repos = BiocManager::repositories())
 
 #   Load objects
-spe = qs_read('spe_shiny.qs2')
+dataset = open_app_dataset('app_inputs')
 modeling_results = qs_read('modeling_results.qs2')
 sce_pb = qs_read('sce_pb_shiny.qs2')
 sig_genes = qs_read('sig_genes_shiny.qs2')
@@ -35,7 +35,7 @@ colData(sce_pb) = colData(sce_pb)[, all_vars_pb]
 
 ## Deploy the website
 run_app(
-    spe,
+    dataset,
     sce_layer = sce_pb,
     modeling_results = modeling_results,
     sig_genes = sig_genes,

@@ -1,98 +1,59 @@
 # Visium HD nuclear-boundary app inputs
 
-The new workflow leaves the existing Shiny deployment unchanged. It uses
-bin2cell H&E nuclear masks, not Space Ranger polygons. Expression remains the
-existing expanded-primary-cell expression. All coordinates remain in the
-anatomically oriented SPE frame, including the arbitrary-angle Br9902 pieces.
+This workflow uses bin2cell H&E nuclear masks with the existing expanded-primary-cell expression. Coordinates remain in the anatomically oriented SPE frame, including the Br9902 pieces. Existing production outputs and the deployed app are not modified.
 
-## Scripts and environment
+## Before running
 
-`06_prep_hd_sfe.R` / `.sh` export cell metadata, then construct the SFE and call
-`spatialLIBD::prepare_app_inputs()`. Use R 4.6 with SpatialFeatureExperiment,
-sf, readr, jsonlite, sessioninfo, and the installed `spot-viewer-redesign`
-spatialLIBD build (including BPCells). The wrapper loads `conda_R/4.6`.
+Run from `code/12_apps_and_sharing`; create `../../processed-data/12_apps_and_sharing/logs` first if needed. The wrappers load `conda_R/4.6` for R and `visium_hd/1.0` for Python, including libvips. The R stages share the unnumbered `prep_hd_sfe.R`; each stage's output directory has the same numbered stem as its wrapper.
 
-`07_prep_hd_assets.py` / `.sh` validate bin2cell identity, polygonize sparse
-nuclear masks, recover per-piece transforms, and generate full-resolution,
-oriented, tiled pyramidal OME-BigTIFFs. The wrapper loads `visium_hd/1.0`,
-which supplies the Python dependencies and native libvips runtime with TIFF
-support. No interpreter-path override or separate environment setup is needed.
+**Important:** The existing legacy `processed-data/12_apps_and_sharing/07_prep_hd_assets` contains sample directories without the per-sample manifests and app-ready PNGs required by the new workflow. Archive or rename that old 07 directory before running with the new defaults; do not delete it. There is no automatic overwrite or migration. Use fresh destinations for the other stages as well; existing completed outputs are refused.
 
 ## Execution order
 
-Run these commands from `code/12_apps_and_sharing`; create the existing-style
-`../../processed-data/12_apps_and_sharing/logs` directory first if needed.
-Each output must be new: existing outputs are never overwritten.
+Submit each no-argument job only after the previous stage finishes successfully. Wait for **all** stage 07 array tasks to finish before submitting stage 08.
 
 ```bash
-sbatch 06_prep_hd_sfe.sh --export-cells
-# Wait for export to finish:
+sbatch 06_export_hd_cells.sh
+# Wait for 06 to succeed.
 sbatch 07_prep_hd_assets.sh
-# Wait for image/geometry generation and review matching_qc.csv and overlays:
-sbatch 06_prep_hd_sfe.sh --prepare
+# Wait for all tasks to succeed (array 1-10%3: at most 3 concurrent).
+sbatch 08_check_hd_assets.sh
+# Wait for 08 to succeed; review its reports and all overlays before proceeding.
+sbatch 09_prepare_hd_app.sh
+# Wait for 09 to succeed.
 ```
 
-The last command intentionally stops if any SPE cell lacks a verified nuclear
-boundary. After reviewing the QC, explicitly add `--allow-unmatched` to exclude
-those cells and write `excluded_cells.csv`. No proximity substitutions are made.
-Do not submit an exclusion-enabled job until that policy is approved.
+Stage 07 can retry failed array indices; it refuses to overwrite completed sample directories. After stage 08, review `processed-data/12_apps_and_sharing/08_check_hd_assets/asset_summary.csv` and `excluded_cells.csv`, and visually inspect `plots/12_apps_and_sharing/07_prep_hd_assets/<sample>/overlay.svg` for every sample. Approve exclusions and alignment before stage 09. The stage 09 wrapper enables `--allow-unmatched` and excludes only cells whose keys and sample IDs exactly match the stage 08 exclusion report; it makes no proximity substitutions.
 
-Defaults are relative to the project root:
-
-| Artifact | Location under processed-data/12_apps_and_sharing |
+| Stage | Output under `processed-data/12_apps_and_sharing` |
 |---|---|
-| Source annotated SPE | `01_prep_objects/spe_cell_habenula_atlas.rds` |
-| Exported metadata | `06_prep_hd_sfe/cells.csv` |
-| Nuclear polygons, images, transforms, QC | `07_prep_hd_assets/` |
-| SFE and disk-backed app dataset | `08_prepare_hd_app/` |
+| 06 | `06_export_hd_cells/cells.csv` from `01_prep_objects/spe_cell_habenula_atlas.rds` |
+| 07 | `07_prep_hd_assets/<sample>/`: matched cells, nuclear boundaries, full-resolution OME-TIFF, low-resolution PNG, QC and manifest |
+| 08 | `08_check_hd_assets/`: collection manifest, `asset_summary.csv` and `excluded_cells.csv` |
+| 09 | `09_prepare_hd_app/app_inputs/`: prepared disk-backed app dataset |
 
-The final output contains `app_inputs/`, `sfe_cell_habenula_atlas.rds`,
-`fullres_images.rds`, and session information. Images are also copied into the
-prepared app dataset by spatialLIBD: allow space for both source pyramids and
-the app copy. Different tissue-piece orientations mean most capture images
-must be rendered separately; processing uses the full capture field, not a crop.
+Stage 09 publishes only `app_inputs/` in its output directory, not separate duplicate SFE or image-registration RDS files or a session file. The app dataset includes its own image assets; allow space for the source pyramids and app copies.
 
-## Pilot and validation
+## Images and validation
 
-Use a fresh destination for each check/pilot. `--sample Br9902_1` can be passed
-to both scripts for a one-piece pilot. If R preparation uses `--sample`, its
-asset manifest must contain exactly that sample. Alternatively generate all
-assets and prepare all samples together.
+Each sample has a low-resolution PNG registered in SFE `imgData`; its scene uses the explicit full-resolution pixel extent and downward-increasing image y. The oriented full-resolution OME-TIFF is the default image. SPE coordinates, assays, ranges and dimension reductions are retained; old approximate thumbnails are dropped. Stage 08 validates actual generated image headers, pyramid levels, PNG dimensions, registration metadata and cell consistency, but visual alignment still requires overlay review.
+
+Regression tests can be run from `code/12_apps_and_sharing`:
 
 ```bash
 module load visium_hd/1.0
-python 07_prep_hd_assets.py --check-only --output-dir /path/to/new/check
-python 07_prep_hd_assets.py --geometry-only --sample Br9902_1 --output-dir /path/to/new/pilot
 python -B -m unittest discover -s tests
+module load conda_R/4.6
+Rscript tests/test_hd_sfe.R
 ```
 
-Check-only scans label provenance and fits transforms, without writing polygons
-or pyramids. Geometry-only writes polygons but is not accepted as a final R
-preparation input. Inspect the per-piece `overlay.svg` with its neighboring
-`thumbnail.png` after image generation, especially both Br9902 pieces; inspect
-native-resolution regions too before deployment.
-
-Initial all-sample checks on the existing atlas metadata found 287,181 matched
-cells and 144 exclusions: 138 aggregate-metadata conflicts and six missing IDs.
-All ten transform fits had maximum retained residual below 1.28 pixels. These
-figures may change when source artifacts change. A 200-nucleus Br9902 geometry
-pilot succeeded. Image generation has not yet been verified with the updated
-module; run the tests above before processing full-resolution images. The image
-integration test should run rather than skip in the updated module.
-
-The native mask is reconstructed in full-resolution image coordinates using
-its actual saved crop dimensions, then transformed with the same affine as
-the full image. The nominal bin2cell label-lookup scale is retained separately
-for provenance validation. Holes and disjoint nuclear components are preserved.
-SPE coordinates and dimension reductions are retained; legacy approximate
-thumbnails are not carried into the SFE. Image registration explicitly uses
-pixel extents and downward-increasing image y.
+The Python suite has 22 tests: the current console passed 20 and skipped two because libvips was unavailable; an agent run with the module passed all 22. The R regression test, including the static spatial plot build and image registration checks, passed with a synthetic image fixture. That fixture does not validate real OME images; stage 08 checks those. The full new pipeline has not been run on production data.
 
 ## Opening the prepared dataset
 
 ```r
 dataset = spatialLIBD::open_app_dataset(here::here(
-    'processed-data', '12_apps_and_sharing', '08_prepare_hd_app', 'app_inputs'
+    'processed-data', '12_apps_and_sharing', '09_prepare_hd_app', 'app_inputs'
 ))
 spatialLIBD::run_app(
     dataset,
@@ -107,6 +68,4 @@ spatialLIBD::run_app(
 )
 ```
 
-This example disables the pseudobulk panel for a minimal spatial-viewer check.
-The existing pseudobulk/model/significant-gene QS2 files from `01_prep_objects`
-can be supplied for that panel without regenerating the modeling results.
+This minimal spatial-viewer check disables the pseudobulk panel. The existing pseudobulk/model/significant-gene QS2 files from `01_prep_objects` can be supplied for that panel without regenerating the modeling results.

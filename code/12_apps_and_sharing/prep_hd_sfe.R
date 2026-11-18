@@ -1,8 +1,21 @@
 #!/usr/bin/env Rscript
 
-# Export SPE cell coordinates for 07_prep_hd_assets.py, then attach the
-# resulting full-resolution images and nuclear boundaries to the atlas.
+# Export SPE cell coordinates at stage 06, then prepare the app at stage 09
+# using the reviewed stage 08 manifest.
 
+library(tidyverse)
+library(here)
+library(sessioninfo)
+library(SpatialExperiment)
+library(SpatialFeatureExperiment)
+library(spatialLIBD)
+
+base_dir = here('processed-data', '12_apps_and_sharing')
+spe_path_default = file.path(base_dir, '01_prep_objects',
+                             'spe_cell_habenula_atlas.rds')
+cells_path_default = file.path(base_dir, '06_export_hd_cells', 'cells.csv')
+assets_dir_default = file.path(base_dir, '08_check_hd_assets')
+output_dir_default = file.path(base_dir, '09_prepare_hd_app')
 cell_fields = c('key', 'sample_id', 'array_row', 'array_col', 'bin_count', 'x', 'y')
 
 ################################################################################
@@ -12,13 +25,12 @@ cell_fields = c('key', 'sample_id', 'array_row', 'array_col', 'bin_count', 'x', 
 fail = function(...) stop(..., call. = FALSE)
 
 parse_args = function(args) {
-    base_dir = here::here('processed-data', '12_apps_and_sharing')
     options = list(
         mode = '--prepare',
-        spe = file.path(base_dir, '01_prep_objects', 'spe_cell_habenula_atlas.rds'),
-        cells = file.path(base_dir, '06_prep_hd_sfe', 'cells.csv'),
-        'assets-dir' = file.path(base_dir, '07_prep_hd_assets'),
-        'output-dir' = file.path(base_dir, '08_prepare_hd_app'),
+        spe = spe_path_default,
+        cells = cells_path_default,
+        'assets-dir' = assets_dir_default,
+        'output-dir' = output_dir_default,
         sample = NULL,
         'allow-unmatched' = FALSE,
         help = FALSE
@@ -126,7 +138,7 @@ read_assets_manifest = function(assets_dir, samples) {
     manifest = jsonlite::fromJSON(path, simplifyVector = FALSE)
     if (!is.list(manifest) || !isTRUE(manifest$schema_version == 1) ||
         !identical(manifest$check_only, FALSE) || !is.list(manifest$samples)) {
-        fail('Expected a version 1 asset manifest from a non-check-only run: ', path)
+        fail('Expected a stage 08 version 1 asset manifest: ', path)
     }
     ids = vapply(manifest$samples, function(record) {
         if (!is.list(record)) fail('Invalid manifest sample record')
@@ -141,7 +153,35 @@ read_assets_manifest = function(assets_dir, samples) {
              paste(setdiff(ids, samples), collapse = ', '))
     }
     list(path = path, source_cells = manifest$cells,
+         cells_sha256 = manifest$cells_sha256,
          samples = stats::setNames(manifest$samples, ids)[samples])
+}
+
+check_source_cells = function(manifest, current) {
+    path = require_file(manifest$source_cells, 'stage 06 cell export')
+    if (!is.null(manifest$cells_sha256) &&
+        !identical(digest::digest(file = path, algo = 'sha256'),
+                   manifest$cells_sha256)) {
+        fail('Stage 06 cell export changed after stage 08; rerun validation.')
+    }
+    source = read_csv(path, show_col_types = FALSE, progress = FALSE)
+    if (!all(cell_fields %in% names(source))) {
+        fail('Invalid stage 06 cell export: ', path)
+    }
+    source = source[source$sample_id %in% current$sample_id, ]
+    validate_ids(source$key, 'source cell keys', unique = TRUE)
+    index = match(current$key, source$key)
+    if (nrow(source) != nrow(current) || anyNA(index) ||
+        !identical(current$sample_id, source$sample_id[index])) {
+        fail('Stage 06 cell identities differ from the current SPE.')
+    }
+    for (field in cell_fields[3:7]) {
+        values = source[[field]][index]
+        if (any(!is.finite(values)) ||
+            any(abs(values - current[[field]]) > 1e-8)) {
+            fail('Stage 06 cell metadata differ from the current SPE: ', field)
+        }
+    }
 }
 
 read_matched_cells = function(path, current, sample_id) {
@@ -188,6 +228,7 @@ read_sample_assets = function(record, current, assets_dir) {
     }
     paths = list(
         image = asset_path(record$image, 'full-resolution image'),
+        lowres = asset_path(record$lowres, 'low-resolution PNG'),
         geojson = asset_path(record$geojson, 'boundary GeoJSON'),
         cells = asset_path(record$cells, 'matched cells CSV')
     )
@@ -195,6 +236,14 @@ read_sample_assets = function(record, current, assets_dir) {
     if (!is.numeric(extent) || length(extent) != 4L || any(!is.finite(extent)) ||
         any(extent[3:4] <= extent[1:2]) || !identical(record$y_direction, 'down')) {
         fail('Invalid full-resolution image extent or y_direction for ', sample_id)
+    }
+    extent = as.numeric(extent)
+    lowres = list(scale = record$lowres_scale_factor,
+                  width = record$lowres_width, height = record$lowres_height)
+    positive = function(x) is.numeric(x) && length(x) == 1L &&
+        is.finite(x) && x > 0
+    if (!all(vapply(lowres, positive, logical(1)))) {
+        fail('Invalid low-resolution scale or dimensions for ', sample_id)
     }
     keys = read_matched_cells(paths$cells, current, sample_id)
     if (!length(keys)) fail('No matched cells remain in SPE sample ', sample_id)
@@ -216,9 +265,29 @@ read_sample_assets = function(record, current, assets_dir) {
     }
     list(
         boundaries = boundaries[, c('key', 'sample_id')], paths = paths,
+        lowres = lowres,
         image = list(path = paths$image, type = 'ome-tiff', image_id = 'fullres',
                      extent = extent, y_direction = 'down')
     )
+}
+
+check_exclusions = function(excluded, assets_dir) {
+    path = require_file(file.path(assets_dir, 'excluded_cells.csv'),
+                        'stage 08 exclusion report')
+    report = read_csv(path, col_types = cols(.default = col_character()),
+                      progress = FALSE)
+    fields = c('key', 'sample_id')
+    if (!all(fields %in% names(report)) || nrow(problems(report))) {
+        fail('Invalid stage 08 exclusion report: ', path)
+    }
+    validate_ids(report$key, 'reported excluded cell keys', unique = TRUE)
+    validate_ids(report$sample_id, 'reported excluded sample IDs')
+    index = match(excluded$key, report$key)
+    if (nrow(excluded) != nrow(report) || anyNA(index) ||
+        !identical(excluded$sample_id, report$sample_id[index])) {
+        fail('Excluded SPE cell keys and sample IDs must exactly match ', path)
+    }
+    path
 }
 
 ################################################################################
@@ -255,6 +324,36 @@ make_sfe = function(spe, boundaries, provenance) {
     sfe
 }
 
+register_images = function(sfe, assets) {
+    fullres_images = lapply(assets, `[[`, 'image')
+    # Use StoredSpatialImage for the PNG. The SFE addImg method constructs
+    # a SpatRasterImage whose native extent would override the scene extent.
+    images = lapply(names(assets), function(sample) {
+        asset = assets[[sample]]
+        image = SpatialExperiment::SpatialImage(asset$paths$lowres)
+        raster = SpatialExperiment::imgRaster(image)
+        if (ncol(raster) != asset$lowres$width ||
+            nrow(raster) != asset$lowres$height) {
+            fail('Low-resolution PNG dimensions differ from the manifest for ',
+                 sample)
+        }
+        S4Vectors::DataFrame(sample_id = sample, image_id = 'lowres',
+                             data = I(list(image)),
+                             scaleFactor = asset$lowres$scale)
+    })
+    SpatialExperiment::imgData(sfe) = do.call(rbind, images)
+    # spatialLIBD appends lowres from imgData with the scene extent and the
+    # first registered source's y direction. The PNG is a resized whole scene.
+    S4Vectors::metadata(sfe)$viewer_images = lapply(names(fullres_images),
+        function(sample) {
+            fullres = fullres_images[[sample]]
+            list(sample_id = sample, default_image_id = 'fullres',
+                 extent_pixels = fullres$extent, sources = list(fullres))
+        }
+    )
+    sfe
+}
+
 prepare_hd = function(spe, cells, spe_path, assets_dir, output_dir,
                        allow_unmatched = FALSE, sample = NULL) {
     output_dir = sub('([^/])/+$', '\\1', output_dir)
@@ -263,6 +362,7 @@ prepare_hd = function(spe, cells, spe_path, assets_dir, output_dir,
     if (!dir.exists(parent)) fail('Output parent must already exist: ', parent)
     samples = unique(cells$sample_id)
     manifest = read_assets_manifest(assets_dir, samples)
+    check_source_cells(manifest, cells)
     assets = lapply(manifest$samples, function(record) {
         current = cells[cells$sample_id == record$sample_id, , drop = FALSE]
         read_sample_assets(record, current, dirname(manifest$path))
@@ -272,14 +372,14 @@ prepare_hd = function(spe, cells, spe_path, assets_dir, output_dir,
     index = match(cells$key, boundaries$key)
     keep = !is.na(index)
     excluded = cells[!keep, , drop = FALSE]
+    exclusion_report = if (allow_unmatched) {
+        check_exclusions(excluded, dirname(manifest$path))
+    }
     if (nrow(excluded)) {
         msg = paste(nrow(excluded), 'selected SPE cells have no boundary.')
         if (!allow_unmatched) fail(msg, ' Rebuild assets or use --allow-unmatched.')
-        warning(msg, ' Excluding them from the export; see excluded_cells.csv.',
+        warning(msg, ' Excluding only cells documented in ', exclusion_report,
                 call. = FALSE)
-    }
-    if (!setequal(cells$sample_id[keep], samples)) {
-        fail('Cannot prepare an SPE sample with no matched cells.')
     }
     if (nrow(excluded)) spe = spe[, keep]
     boundaries = boundaries[index[keep], , drop = FALSE]
@@ -289,26 +389,19 @@ prepare_hd = function(spe, cells, spe_path, assets_dir, output_dir,
     companions = stats::setNames(file.path(dirname(spe_path),
                                             paste0(companion_names, '.qs2')),
                                  companion_names)
-    fullres_images = lapply(assets, `[[`, 'image')
     provenance = list(
         spe = spe_path, manifest = manifest$path, source_cells = manifest$source_cells,
         sample = sample, assets = lapply(assets, `[[`, 'paths'),
-        companions = companions[file.exists(companions)]
+        companions = companions[file.exists(companions)],
+        exclusion_report = exclusion_report
     )
-    sfe = make_sfe(spe, boundaries, provenance)
+    sfe = make_sfe(spe, boundaries, provenance) |>
+        register_images(assets)
 
     stage = tempfile('.hd-app-', tmpdir = parent)
     if (!dir.create(stage)) fail('Cannot create staging directory: ', stage)
     on.exit(unlink(stage, recursive = TRUE), add = TRUE)
-    spatialLIBD::prepare_app_inputs(sfe, file.path(stage, 'app_inputs'),
-                                  fullres_images = fullres_images)
-    saveRDS(sfe, file.path(stage, 'sfe_cell_habenula_atlas.rds'))
-    saveRDS(fullres_images, file.path(stage, 'fullres_images.rds'))
-    if (nrow(excluded)) {
-        readr::write_csv(excluded, file.path(stage, 'excluded_cells.csv'))
-    }
-    writeLines(capture.output(sessioninfo::session_info()),
-               file.path(stage, 'session_info.txt'))
+    prepare_app_inputs(sfe, file.path(stage, 'app_inputs'))
     require_new(output_dir)
     if (!file.rename(stage, output_dir)) fail('Cannot publish output: ', output_dir)
     invisible(output_dir)
@@ -318,7 +411,7 @@ main = function(args = commandArgs(trailingOnly = TRUE)) {
     options = parse_args(args)
     if (options$help) {
         cat(
-            'Usage: 06_prep_hd_sfe.R [--prepare | --export-cells] [--spe FILE]',
+            'Usage: prep_hd_sfe.R [--prepare | --export-cells] [--spe FILE]',
             '                        [--sample TISSUE_ID]',
             '  --export-cells [--cells FILE]   Export coordinates for Python.',
             '  --prepare [--assets-dir DIR] [--output-dir DIR] [--allow-unmatched]',
@@ -338,16 +431,6 @@ main = function(args = commandArgs(trailingOnly = TRUE)) {
         }
     }
     spe_path = require_file(options$spe, 'SPE RDS')
-    if (options$mode == '--prepare') {
-        if (!requireNamespace('SpatialFeatureExperiment', quietly = TRUE) ||
-            !requireNamespace('spatialLIBD', quietly = TRUE) ||
-            !all(c('prepare_app_inputs', 'open_app_dataset') %in%
-                 getNamespaceExports('spatialLIBD'))) {
-            fail('Preparation requires SpatialFeatureExperiment and the ',
-                 'spot-viewer-redesign build of spatialLIBD in this R library.')
-        }
-    }
-    loadNamespace('SpatialExperiment')
     message(Sys.time(), ' | Reading ', spe_path)
     spe = readRDS(spe_path)
     if (!methods::is(spe, 'SpatialExperiment')) fail('Input is not an SPE: ', spe_path)
@@ -365,7 +448,7 @@ main = function(args = commandArgs(trailingOnly = TRUE)) {
                    options$sample)
     }
     message(Sys.time(), ' | Wrote ', path)
-    print(sessioninfo::session_info())
+    print(session_info())
     invisible(path)
 }
 
